@@ -1,0 +1,89 @@
+# Tests the newest release on real Windows, Mac and Linux computers of GitHub. Free for a public repository.
+# It uses only the installers that are already public. No source, no key and no password is needed.
+# To run it: Actions, "Test on Windows, Mac and Linux", Run workflow.
+name: Test on Windows, Mac and Linux
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest, file: "*Setup*.exe" }
+          - { name: Linux, os: ubuntu-latest, file: "*linux.deb" }
+          - { name: Mac Apple Silicon, os: macos-latest, file: "*mac-apple-silicon.zip" }
+          - { name: Mac Intel, os: macos-15-intel, file: "*mac-intel.zip" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the installer from the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILE: ${{ matrix.file }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern "$FILE" --dir dl
+          ls -la dl
+      - name: Install it
+        run: |
+          case "$RUNNER_OS" in
+            Windows)
+              powershell -NoProfile -Command "Start-Process -Wait -FilePath (Get-ChildItem dl\*.exe | Select-Object -First 1).FullName -ArgumentList '/S'"
+              EXE=""; for i in $(seq 1 30); do EXE=$(find "$(cygpath -u "$LOCALAPPDATA")/Programs" -name "PANAISOFT ERP.exe" 2>/dev/null | head -1); [ -n "$EXE" ] && break; sleep 2; done
+              [ -n "$EXE" ] || { echo "The installer did not install the software"; exit 1; }
+              echo "APP=$(cygpath -w "$EXE")" >> "$GITHUB_ENV" ;;
+            Linux)
+              sudo apt-get update -q && sudo apt-get install -y -q ./dl/*.deb xvfb
+              echo "APP=/opt/PANAISOFT ERP/panaisoft-erp" >> "$GITHUB_ENV" ;;
+            macOS)
+              unzip -q dl/*.zip -d app
+              codesign --verify --deep --strict "app/PANAISOFT ERP.app" && echo "The signature is whole"
+              spctl --assess --type execute "app/PANAISOFT ERP.app" || echo "Apple has not approved this app yet, so a customer has to press Open Anyway once"
+              echo "APP=$PWD/app/PANAISOFT ERP.app/Contents/MacOS/PANAISOFT ERP" >> "$GITHUB_ENV" ;;
+          esac
+      - name: Use it like a shop
+        env:
+          NAME: ${{ matrix.name }}
+        run: |
+          mkdir -p work && cd work && npm init -y > /dev/null && npm install playwright-core --no-audit --no-fund
+          cat > check.mjs <<'END_OF_CHECK'
+          // Opens the installed software like a shop would, makes bills, backs up, brings back, closes and opens it again.
+          import { spawn } from 'node:child_process'; import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import { chromium } from 'playwright-core';
+          const APP = process.env.APP, D = fs.mkdtempSync(path.join(os.tmpdir(), 'shop-')), OUT = process.env.OUT || 'shots', rows = []; fs.mkdirSync(OUT, { recursive: true }); let port = 9340, app;
+          const wait = (ms) => new Promise((r) => setTimeout(r, ms)), done = (what, more = '') => { rows.push(['OK', what, more]); console.log('OK  ', what, more); }, must = (x, what) => { if (!x) throw new Error(what); };
+          async function open() {
+            port++; const q = spawn(APP, [`--user-data-dir=${D}`, `--remote-debugging-port=${port}`, ...(process.env.EXTRA ? [process.env.EXTRA] : [])], { stdio: 'inherit' }); let over = false; q.once('exit', () => { over = true; }); app = q; let b;
+            for (let i = 0; i < 120 && !b; i++) { await wait(500); must(!over, 'The software closed by itself while starting'); b = await chromium.connectOverCDP(`http://127.0.0.1:${port}`).catch(() => null); } must(b, 'The software did not start in 60 seconds');
+            let w; for (let i = 0; i < 60 && !w; i++) { w = b.contexts()[0]?.pages().find((p) => p.url().startsWith('file:')); if (!w) await wait(500); } must(w, 'No window appeared'); await w.waitForSelector('.panel, .shell', { timeout: 30000 });
+            const call = (k) => async (n, x, t) => { const r = await w.evaluate(([k, n, x, t]) => window.erp[k](n, x, t), [k, n, x, t]); must(!r.error && !r.ok?.error, `${n}: ${r.error || r.ok?.error}`); return r.ok; };
+            return { w, api: call('api'), sys: call('sys'), close: async () => { await w.evaluate(() => window.close()).catch(() => {}); for (let i = 0; i < 60 && !over; i++) await wait(500); must(over, 'The software did not close'); } };
+          }
+          const pass = 'test-' + Math.random().toString(36).slice(2);
+          const look = async (s, name) => { await s.w.reload(); await s.w.locator('input[type=password]').fill(pass); await s.w.keyboard.press('Enter'); await s.w.waitForSelector('.side', { timeout: 20000 }); await wait(1500); await s.w.screenshot({ path: path.join(OUT, name + '.png') }); };
+          let bad = null; try {
+            let t = Date.now(), s = await open(); const boot = await s.sys('boot'); done('Opens', `version ${boot.version}, ${process.platform} ${process.arch}, ${((Date.now() - t) / 1000).toFixed(1)} s`);
+            await s.sys('mode', { mode: 'main' }); await s.sys('local', { lang: 'ta' }); await s.api('app.setup', { shop: { name: 'Test shop', country: 'IN', state: 'Tamil Nadu' }, business: { type: 'mini' }, admin: 'Owner', pass, gst: 'off', features: {} }); let tok = (await s.api('auth.login', { user_id: 1, pass })).token; await s.sys('helloSave', { token: tok, no: true }); await s.api('items.save', { name: 'அரிசி 1 கிலோ', price: 6200, track: 0 }, tok);
+            const bill = () => s.api('bills.save', { lines: [{ item_id: 1, qty_m: 1000 }], pay: [{ mode: 'cash', amount: 6200 }] }, tok); t = Date.now(); for (let i = 0; i < 100; i++) await bill(); done('100 bills saved', `${Math.round((Date.now() - t) / 100)} ms each`);
+            await look(s, '1-home-tamil'); await s.w.locator('.side li button').nth(1).click(); await wait(800); await s.w.screenshot({ path: path.join(OUT, '2-new-bill.png') }); done('Screens in Tamil');
+            tok = (await s.api('auth.login', { user_id: 1, pass })).token; done('Printer list', `${(await s.sys('printers')).length} found here`); const b = await s.sys('backupNow', { token: tok }); must(fs.statSync(b.file).size > 50000, 'The backup is too small'); done('Backup', `${Math.round(fs.statSync(b.file).size / 1024)} KB`);
+            await bill(); const c = await s.sys('restorePick', { token: tok, file: b.file }); must(c.bills === 100, `The backup has ${c.bills} bills`); await s.sys('restoreApply', { token: tok, name: c.name }); done('Backup brought back', '100 bills'); await s.close(); done('Closes');
+            s = await open(); tok = (await s.api('auth.login', { user_id: 1, pass })).token; const n = (await s.api('home', {}, tok)).bills; must(n === 100, `After opening again there are ${n} bills`); await look(s, '3-opened-again'); done('Opens again with the same data'); await s.close();
+          } catch (e) { bad = e; rows.push(['FAILED', e.message, '']); console.log('FAILED', e.stack); app?.kill(); }
+          const log = path.join(D, 'errors.log'), lines = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : ''; if (lines) { fs.writeFileSync(path.join(OUT, 'errors.log'), lines); console.log('errors.log:\n' + lines.slice(0, 4000)); }
+          if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### ${process.env.NAME}\n\n| | | |\n|---|---|---|\n${rows.map(([a, b, c]) => `| ${a === 'OK' ? '✅' : '❌'} | ${b} | ${c} |`).join('\n')}\n\nError lines: ${lines ? 'yes, see the pictures file' : 'none'}\n`);
+          process.exit(bad ? 1 : 0);
+          END_OF_CHECK
+          if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a node check.mjs; else node check.mjs; fi
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pictures ${{ matrix.name }}
+          path: work/shots
+          if-no-files-found: ignore
